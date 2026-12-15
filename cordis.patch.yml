@@ -1,0 +1,52 @@
+# LAN subnet access: serve the Web GUI on this machine's LAN addresses and
+# admit only the configured source ranges. The GUI keeps its own listener;
+# every relay here belongs to the inserted row and is closed, with the sockets
+# it holds, when the row is disabled or the bundle is removed.
+#
+# Layer order matters: this patch overrides the `connection` and `web-runtime`
+# rows that `@deepseek-ai/dsh-web-app` defines, so this bundle must stay after
+# it in the profile's `dsh.profile.bundles` list. An earlier position only
+# produces "entry not found" warnings: the relays would listen while every LAN
+# request answers 403.
+- insert:
+    - id: lan-subnet-access
+      name: dsh-lan-subnet-access
+      config:
+        # Local IPv4 addresses to expose. Empty means: every local IPv4 address
+        # that already falls inside `allow` below.
+        listen:
+          - 192.168.2.108
+          - 10.0.8.100
+        # Source ranges admitted. A peer outside them is closed before any
+        # connection to the GUI listener is opened. Prefix 0 is refused.
+        allow:
+          - 192.168.0.0/16
+          - 10.0.8.0/24
+        # Port served on each exposed address; not the GUI's own port.
+        port: 3080
+        # Log each refused source, at most once every two seconds.
+        logDenied: true
+        # Concurrent connections per exposed address.
+        maxConnections: 128
+
+# The relay forwards the browser's own Host and Origin, so Connection must trust
+# the authorities browsers use. Exact host:port on purpose: a port-less entry
+# would authorize any port, and this deployment serves only 3080. A patch
+# replaces the whole config of the target row, so the row's `--trusted-host`
+# and `--public-url` command-line values no longer apply while this patch
+# exists.
+- id: connection
+  config:
+    trustedHosts:
+      - 192.168.2.108:3080
+      - 10.0.8.100:3080
+
+# Advertise the LAN address, so Settings > Remote connection can show the QR
+# code and copy a login link another device can open. The row's other keys are
+# restated because a patch replaces the whole config.
+- id: web-runtime
+  config:
+    publicUrl: http://192.168.2.108:3080/
+    surfaceContext: true
+    openBrowser: false
+    printUrl: true
