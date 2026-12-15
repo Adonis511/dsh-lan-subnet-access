@@ -18,10 +18,27 @@
  */
 import net from 'node:net'
 import os from 'node:os'
+import z from '@deepseek-ai/schemastery'
 
 const DEFAULT_PORT = 3080
 const DEFAULT_MAX_CONNECTIONS = 128
 const DENY_LOG_INTERVAL_MS = 2000
+const CIDR_PATTERN = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\/(?:[1-9]|1\d|2\d|3[0-2]))?$/
+
+/**
+ * Row configuration. `allow` is volatile so the settings form can read and
+ * save it without restarting the plugin; the relay then updates its admission
+ * list in place. The other fields stay ordinary configuration.
+ */
+export const Config = z.object({
+  listen: z.array(z.string()).default([]),
+  allow: z.array(z.string().pattern(CIDR_PATTERN)).default([]).volatile(),
+  port: z.number().step(1).min(1).max(65535),
+  logDenied: z.boolean().default(true),
+  maxConnections: z.number().step(1).min(1).default(DEFAULT_MAX_CONNECTIONS),
+  upstreamHost: z.string(),
+  upstreamPort: z.number().step(1).min(1).max(65535),
+})
 
 /**
  * Parse one CIDR entry into its IPv4 network and mask. Prefix 0 is refused: it
@@ -112,13 +129,17 @@ function parseIPv4(text) {
 
 /**
  * Read the row's config, rejecting typos instead of narrowing the policy.
- * @param {unknown} config - the row's config value.
+ * @param {unknown} config - the row's config value; `allow` may be a volatile
+ *   reference (`{ get() }`) after activation.
  * @param {{ host: string, port: number } | undefined} origin - the listener origin, when known.
  * @returns {{ allow: Array<{ network: number, mask: number }>, listen: string[], port: number, upstreamHost: string, upstreamPort: number, logDenied: boolean, maxConnections: number }} effective settings.
  */
 function readSettings(config, origin) {
   const entries = config !== null && typeof config === 'object' ? config : {}
-  const allow = parseCidrs(entries.allow ?? [])
+  const allowValue = entries.allow !== null && typeof entries.allow === 'object' && typeof entries.allow.get === 'function'
+    ? entries.allow.get()
+    : entries.allow
+  const allow = parseCidrs(allowValue ?? [])
   const listen = entries.listen ?? []
   if (!Array.isArray(listen)) throw new Error('lan-subnet-access: listen must be a list of local IPv4 addresses')
   for (const address of listen) {
@@ -191,16 +212,21 @@ function resolveListen(configured, allow, bindHost) {
  * @param {number} options.maxConnections - concurrent connections this relay accepts.
  * @param {(message: string) => void} options.warn - warning sink.
  * @param {(message: string) => void} options.note - informational sink.
- * @returns {{ close: () => void }} the relay handle; closing it stops accepting and destroys its sockets.
+ * @returns {{ updateAllow: (allow: Array<{ network: number, mask: number }>) => void, close: () => void }} the relay handle; closing it stops accepting and destroys its sockets.
  */
-function createRelay({ address, port, upstreamHost, upstreamPort, allow, logDenied, maxConnections, warn, note }) {
+function createRelay({ address, port, upstreamHost, upstreamPort, allow: initialAllow, logDenied, maxConnections, warn, note }) {
   const sockets = new Set()
+  const connections = new Map()
+  let allow = initialAllow
   let deniedSinceLog = 0
   let lastDeniedLog = 0
 
   const server = net.createServer((socket) => {
     sockets.add(socket)
-    socket.once('close', () => sockets.delete(socket))
+    socket.once('close', () => {
+      sockets.delete(socket)
+      connections.delete(socket)
+    })
     const source = normalizeSource(socket.remoteAddress) ?? 'unknown'
     if (!isAllowedSource(source, allow)) {
       if (logDenied) {
@@ -218,6 +244,7 @@ function createRelay({ address, port, upstreamHost, upstreamPort, allow, logDeni
     const upstream = net.connect({ host: upstreamHost, port: upstreamPort })
     sockets.add(upstream)
     upstream.once('close', () => sockets.delete(upstream))
+    connections.set(socket, { upstream, source })
     // Both directions end gracefully, so a slow reader still receives the tail
     // of a response; an error tears the pair down.
     upstream.on('error', () => { socket.destroy(); upstream.destroy() })
@@ -232,10 +259,25 @@ function createRelay({ address, port, upstreamHost, upstreamPort, allow, logDeni
   server.on('listening', () => note(`lan-subnet-access: relaying ${address}:${port} -> ${upstreamHost}:${upstreamPort}`))
   server.listen({ host: address, port })
   return {
+    /**
+     * Replace the admitted source ranges and drop connections whose source is
+     * no longer allowed, so a revoked subnet loses its established relays too.
+     * @param {Array<{ network: number, mask: number }>} nextAllow - admitted ranges.
+     */
+    updateAllow: (nextAllow) => {
+      allow = nextAllow
+      for (const [socket, connection] of connections) {
+        if (isAllowedSource(connection.source, allow)) continue
+        connections.delete(socket)
+        socket.destroy()
+        connection.upstream.destroy()
+      }
+    },
     close: () => {
       server.close()
       for (const socket of sockets) socket.destroy()
       sockets.clear()
+      connections.clear()
     },
   }
 }
@@ -249,29 +291,66 @@ export function apply(ctx, config) {
   const warn = (message) => ctx.logger.warn(message)
   ctx.effect(() => {
     const origin = readOrigin(ctx.webServer, warn)
-    const settings = readSettings(config, origin)
-    if (settings.allow.length === 0) {
-      warn('lan-subnet-access: allow is empty, so nothing is exposed; add the CIDR ranges to admit')
+    let settings
+    try {
+      settings = readSettings(config, origin)
+    } catch (error) {
+      warn(`lan-subnet-access: cannot apply configuration (${error instanceof Error ? error.message : String(error)}); nothing is exposed`)
       return () => {}
     }
-    const addresses = resolveListen(settings.listen, settings.allow, origin?.host)
-    if (addresses.length === 0) {
-      warn('lan-subnet-access: no local IPv4 address matches listen or the allow list; nothing is exposed')
-      return () => {}
+    const relays = new Map()
+    const closeAll = () => {
+      for (const relay of relays.values()) relay.close()
+      relays.clear()
     }
-    const relays = addresses.map((address) => createRelay({
-      address,
-      port: settings.port,
-      upstreamHost: settings.upstreamHost,
-      upstreamPort: settings.upstreamPort,
-      allow: settings.allow,
-      logDenied: settings.logDenied,
-      maxConnections: settings.maxConnections,
-      warn,
-      note: (message) => ctx.logger.info(message),
-    }))
+    const sync = () => {
+      let allow
+      try {
+        allow = readSettings(config, origin).allow
+      } catch (error) {
+        warn(`lan-subnet-access: cannot apply configuration (${error instanceof Error ? error.message : String(error)}); nothing is exposed`)
+        closeAll()
+        return
+      }
+      if (allow.length === 0) {
+        warn('lan-subnet-access: allow is empty, so nothing is exposed; add the CIDR ranges to admit')
+        closeAll()
+        return
+      }
+      const addresses = resolveListen(settings.listen, allow, origin?.host)
+      for (const [address, relay] of relays) {
+        if (addresses.includes(address)) continue
+        relay.close()
+        relays.delete(address)
+      }
+      if (addresses.length === 0) {
+        warn('lan-subnet-access: no local IPv4 address matches listen or the allow list; nothing is exposed')
+        return
+      }
+      for (const address of addresses) {
+        const existing = relays.get(address)
+        if (existing !== undefined) {
+          existing.updateAllow(allow)
+          continue
+        }
+        relays.set(address, createRelay({
+          address,
+          port: settings.port,
+          upstreamHost: settings.upstreamHost,
+          upstreamPort: settings.upstreamPort,
+          allow,
+          logDenied: settings.logDenied,
+          maxConnections: settings.maxConnections,
+          warn,
+          note: (message) => ctx.logger.info(message),
+        }))
+      }
+    }
+    sync()
+    const off = ctx.on('loader/volatile-update', sync)
     return () => {
-      for (const relay of relays) relay.close()
+      off()
+      closeAll()
     }
   })
 }
