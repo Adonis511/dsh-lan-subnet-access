@@ -18,10 +18,10 @@ window.__ModuleLoader__.load({
 
     const en = {
       title: 'Allowed subnets',
-      description: 'Choose which source networks may reach the Web GUI through the LAN relays. Enter one IPv4 address or CIDR range per line, for example 192.168.0.0/16. An empty list exposes nothing.',
+      description: 'Choose which source networks may reach the Web GUI. The plugin listens on this machine’s non-loopback IPv4 addresses automatically, so no listen address or trusted host needs to be configured. Enter one IPv4 address or CIDR range per line, for example 192.168.0.0/16. An empty list exposes nothing.',
       label: 'Source ranges',
       placeholder: '192.168.0.0/16\n10.0.8.0/24',
-      hint: 'IPv4 only. Prefix 0 is refused. Changes apply immediately; connections from removed ranges are closed.',
+      hint: 'IPv4 only. Prefix 0 is refused. Changes apply immediately; connections from removed ranges are closed. The advertised Remote connection address follows the current LAN addresses.',
       save: 'Save',
       saving: 'Saving…',
       saved: 'Saved. Changes apply immediately.',
@@ -39,10 +39,10 @@ window.__ModuleLoader__.load({
 
     const zh = {
       title: '允许的子网',
-      description: '选择哪些来源网段可以通过局域网中继访问 Web GUI。每行填写一个 IPv4 地址或 CIDR 网段，例如 192.168.0.0/16。列表为空时不会开放任何中继。',
+      description: '选择哪些来源网段可以访问 Web GUI。插件会自动监听本机所有非回环 IPv4 地址，无需另外配置监听地址或可信主机。每行填写一个 IPv4 地址或 CIDR 网段，例如 192.168.0.0/16。列表为空时不会开放任何中继。',
       label: '来源网段',
       placeholder: '192.168.0.0/16\n10.0.8.0/24',
-      hint: '仅支持 IPv4，不接受前缀 0。保存后立即生效；被移除网段的现有连接会断开。',
+      hint: '仅支持 IPv4，不接受前缀 0。保存后立即生效；被移除网段的现有连接会断开。远程连接页面显示的访问地址会随当前局域网地址自动更新。',
       save: '保存',
       saving: '保存中…',
       saved: '已保存，更改立即生效。',

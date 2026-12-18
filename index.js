@@ -9,8 +9,9 @@
  * only when the peer address falls inside one of the configured CIDR ranges.
  *
  * Host and Origin headers pass through unchanged: a remote browser therefore
- * keeps its LAN authority, and that authority must appear in the Connection
- * row's `trustedHosts` (the bundle patch supplies it).
+ * keeps its LAN authority. The plugin registers every exposed authority with
+ * the running Connection service and advertises one of its LAN URLs, so the
+ * operator only configures the admitted source ranges.
  *
  * Every relay belongs to this plugin's fiber: disabling or removing the row
  * stops accepting and destroys the sockets it still holds, while the GUI keeps
@@ -18,20 +19,25 @@
  */
 import net from 'node:net'
 import os from 'node:os'
+import dgram from 'node:dgram'
 import z from '@deepseek-ai/schemastery'
 
 const DEFAULT_PORT = 3080
 const DEFAULT_MAX_CONNECTIONS = 128
 const DENY_LOG_INTERVAL_MS = 2000
+const AUTO_REFRESH_MS = 15_000
 const CIDR_PATTERN = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\/(?:[1-9]|1\d|2\d|3[0-2]))?$/
 
 /**
  * Row configuration. `allow` is volatile so the settings form can read and
  * save it without restarting the plugin; the relay then updates its admission
- * list in place. The other fields stay ordinary configuration.
+ * list in place. Listening is automatic by default, so changing the allowed
+ * source ranges needs no other configuration edit. `listen` remains available
+ * only when `autoListen` is turned off.
  */
 export const Config = z.object({
   listen: z.array(z.string()).default([]),
+  autoListen: z.boolean().default(true),
   allow: z.array(z.string().pattern(CIDR_PATTERN)).default([]).volatile(),
   port: z.number().step(1).min(1).max(65535),
   logDenied: z.boolean().default(true),
@@ -131,8 +137,8 @@ function parseIPv4(text) {
  * Read the row's config, rejecting typos instead of narrowing the policy.
  * @param {unknown} config - the row's config value; `allow` may be a volatile
  *   reference (`{ get() }`) after activation.
- * @param {{ host: string, port: number } | undefined} origin - the listener origin, when known.
- * @returns {{ allow: Array<{ network: number, mask: number }>, listen: string[], port: number, upstreamHost: string, upstreamPort: number, logDenied: boolean, maxConnections: number }} effective settings.
+ * @param {{ protocol: string, host: string, port: number } | undefined} origin - the listener origin, when known.
+ * @returns {{ allow: Array<{ network: number, mask: number }>, listen: string[], autoListen: boolean, port: number, upstreamHost: string, upstreamPort: number, logDenied: boolean, maxConnections: number }} effective settings.
  */
 function readSettings(config, origin) {
   const entries = config !== null && typeof config === 'object' ? config : {}
@@ -140,11 +146,14 @@ function readSettings(config, origin) {
     ? entries.allow.get()
     : entries.allow
   const allow = parseCidrs(allowValue ?? [])
+  const autoListen = entries.autoListen !== false
   const listen = entries.listen ?? []
-  if (!Array.isArray(listen)) throw new Error('lan-subnet-access: listen must be a list of local IPv4 addresses')
-  for (const address of listen) {
-    if (typeof address !== 'string' || parseIPv4(address) === undefined) {
-      throw new Error(`lan-subnet-access: listen entry ${JSON.stringify(address)} is not an IPv4 address literal`)
+  if (!autoListen) {
+    if (!Array.isArray(listen)) throw new Error('lan-subnet-access: listen must be a list of local IPv4 addresses')
+    for (const address of listen) {
+      if (typeof address !== 'string' || parseIPv4(address) === undefined) {
+        throw new Error(`lan-subnet-access: listen entry ${JSON.stringify(address)} is not an IPv4 address literal`)
+      }
     }
   }
   const port = entries.port ?? origin?.port ?? DEFAULT_PORT
@@ -153,7 +162,8 @@ function readSettings(config, origin) {
   if (!Number.isInteger(maxConnections) || maxConnections < 1) throw new Error('lan-subnet-access: maxConnections must be a positive integer')
   return {
     allow,
-    listen: listen,
+    listen: autoListen ? [] : listen,
+    autoListen,
     port,
     upstreamHost: typeof entries.upstreamHost === 'string' ? entries.upstreamHost : origin?.host ?? '127.0.0.1',
     upstreamPort: entries.upstreamPort ?? origin?.port ?? DEFAULT_PORT,
@@ -166,14 +176,14 @@ function readSettings(config, origin) {
  * Read the listener's own origin, so the relay needs no duplicate port config.
  * @param {{ getOrigin?: () => string }} webServer - the Web carrier service.
  * @param {(message: string) => void} warn - warning sink.
- * @returns {{ host: string, port: number } | undefined} host and port, or undefined when unavailable.
+ * @returns {{ protocol: string, host: string, port: number } | undefined} protocol, host and port, or undefined when unavailable.
  */
 function readOrigin(webServer, warn) {
   try {
     const origin = new URL(webServer.getOrigin())
     const port = origin.port === '' ? (origin.protocol === 'https:' ? 443 : 80) : Number(origin.port)
     const host = origin.hostname.startsWith('[') ? origin.hostname.slice(1, -1) : origin.hostname
-    return { host, port }
+    return { protocol: origin.protocol, host, port }
   } catch (error) {
     warn(`lan-subnet-access: cannot read the GUI listener origin (${error instanceof Error ? error.message : String(error)}), assuming ${DEFAULT_PORT}`)
     return undefined
@@ -181,21 +191,74 @@ function readOrigin(webServer, warn) {
 }
 
 /**
- * Choose the addresses to expose: the configured ones, otherwise every local
- * IPv4 address that already sits inside the allow list.
- * @param {string[]} configured - configured `listen` entries.
- * @param {Array<{ network: number, mask: number }>} allow - parsed ranges.
+ * Choose the addresses to expose. Automatic mode uses every non-loopback,
+ * non-link-local IPv4 address on this machine, because `allow` filters source
+ * addresses and must not also determine which local interfaces exist. Explicit
+ * mode uses the configured `listen` list.
+ * @param {string[]} configured - configured `listen` entries, used when automatic mode is off.
+ * @param {boolean} autoListen - whether to expose every local LAN IPv4 address.
  * @param {string | undefined} bindHost - the listener's own bind address, never exposed twice.
  * @returns {string[]} local addresses to listen on.
  */
-function resolveListen(configured, allow, bindHost) {
-  const candidates = configured.length > 0
-    ? configured
-    : Object.values(os.networkInterfaces()).flat()
+export function resolveListen(configured, autoListen, bindHost) {
+  const candidates = autoListen
+    ? Object.values(os.networkInterfaces()).flat()
       .filter((entry) => entry !== undefined && entry.family === 'IPv4' && !entry.internal)
       .map((entry) => entry.address)
-      .filter((address) => isAllowedSource(address, allow))
+      .filter((address) => !address.startsWith('169.254.'))
+    : configured
   return [...new Set(candidates)].filter((address) => address !== bindHost)
+}
+
+/**
+ * Whether one Connection trusted-host entry names a loopback authority.
+ * @param {string} entry - bare `host` or `host:port` authority.
+ * @returns {boolean} true for localhost, 127.0.0.0/8, or ::1.
+ */
+export function isLoopbackAuthority(entry) {
+  try {
+    const hostname = new URL(`http://${String(entry).trim()}`).hostname.toLowerCase()
+    return hostname === 'localhost' || hostname === '[::1]' || hostname === '::1' || hostname.startsWith('127.')
+  } catch (_error) {
+    return false
+  }
+}
+
+/**
+ * Ask the OS which source address it would use for the default route. A UDP
+ * connect only selects a route and sends no packet; if there is no default
+ * route, the callback resolves undefined and the caller uses a fallback.
+ * @returns {Promise<string | undefined>} local IPv4 address on the default route.
+ */
+function discoverPrimaryIPv4() {
+  return new Promise((resolve) => {
+    const socket = dgram.createSocket('udp4')
+    let settled = false
+    let timer
+    const finish = (address) => {
+      if (settled) return
+      settled = true
+      if (timer !== undefined) clearTimeout(timer)
+      try { socket.close() } catch (_error) { /* already closed */ }
+      resolve(address)
+    }
+    timer = setTimeout(() => finish(undefined), 1000)
+    if (typeof timer.unref === 'function') timer.unref()
+    socket.once('error', () => finish(undefined))
+    socket.once('connect', () => {
+      try {
+        const address = socket.address().address
+        finish(typeof address === 'string' ? address : undefined)
+      } catch (_error) {
+        finish(undefined)
+      }
+    })
+    try {
+      socket.connect(53, '8.8.8.8')
+    } catch (_error) {
+      finish(undefined)
+    }
+  })
 }
 
 /**
@@ -291,42 +354,188 @@ export function apply(ctx, config) {
   const warn = (message) => ctx.logger.warn(message)
   ctx.effect(() => {
     const origin = readOrigin(ctx.webServer, warn)
-    let settings
-    try {
-      settings = readSettings(config, origin)
-    } catch (error) {
-      warn(`lan-subnet-access: cannot apply configuration (${error instanceof Error ? error.message : String(error)}); nothing is exposed`)
-      return () => {}
-    }
     const relays = new Map()
+    const connection = ctx.connection
+    const trustedHosts = connection !== undefined && Array.isArray(connection.trustedHosts)
+      ? connection.trustedHosts
+      : undefined
+    const authorityHosts = new Set()
+    let warnedTrusted = false
+    let problem = ''
+
+    const warnTrustedOnce = (message) => {
+      if (warnedTrusted) return
+      warnedTrusted = true
+      warn(message)
+    }
+    const noteProblem = (message) => {
+      if (message === '') {
+        problem = ''
+        return
+      }
+      if (message === problem) return
+      problem = message
+      warn(message)
+    }
     const closeAll = () => {
       for (const relay of relays.values()) relay.close()
       relays.clear()
     }
-    const sync = () => {
-      let allow
+    const refreshRemoteAuthorities = () => {
+      if (connection === undefined || trustedHosts === undefined || typeof connection.allowsRemoteAuthorities !== 'boolean') return
       try {
-        allow = readSettings(config, origin).allow
+        connection.allowsRemoteAuthorities = trustedHosts.some((entry) => !isLoopbackAuthority(entry))
       } catch (error) {
-        warn(`lan-subnet-access: cannot apply configuration (${error instanceof Error ? error.message : String(error)}); nothing is exposed`)
-        closeAll()
+        warnTrustedOnce(`lan-subnet-access: cannot update the Connection remote-authority flag (${error instanceof Error ? error.message : String(error)})`)
+      }
+    }
+    const clearAuthorityHosts = () => {
+      if (trustedHosts === undefined) return
+      try {
+        for (const entry of [...authorityHosts]) {
+          const index = trustedHosts.indexOf(entry)
+          if (index >= 0) trustedHosts.splice(index, 1)
+          authorityHosts.delete(entry)
+        }
+      } catch (error) {
+        warnTrustedOnce(`lan-subnet-access: cannot update Connection trusted hosts (${error instanceof Error ? error.message : String(error)})`)
+      }
+      refreshRemoteAuthorities()
+    }
+    const syncAuthorityHosts = (addresses, port) => {
+      if (trustedHosts === undefined) {
+        warnTrustedOnce('lan-subnet-access: this DSH version does not expose Connection trusted hosts for automatic update; add the exposed address:port values to Connection trustedHosts manually')
         return
       }
+      const desired = new Set(addresses.map((address) => `${address}:${port}`))
+      try {
+        for (const entry of [...authorityHosts]) {
+          if (desired.has(entry)) continue
+          const index = trustedHosts.indexOf(entry)
+          if (index >= 0) trustedHosts.splice(index, 1)
+          authorityHosts.delete(entry)
+        }
+        for (const entry of desired) {
+          if (trustedHosts.includes(entry)) continue
+          trustedHosts.push(entry)
+          authorityHosts.add(entry)
+        }
+      } catch (error) {
+        warnTrustedOnce(`lan-subnet-access: cannot update Connection trusted hosts (${error instanceof Error ? error.message : String(error)}); add the exposed address:port values to Connection trustedHosts manually`)
+      }
+      refreshRemoteAuthorities()
+    }
+
+    let visibleUrl
+    let loggedUrl = ''
+    let wrappedWebApp
+    let wrappedOriginal
+    let wrappedFunction
+    let warnedAdvertiseService
+    const warnAdvertiseOnce = (service, message) => {
+      if (warnedAdvertiseService === service) return
+      warnedAdvertiseService = service
+      warn(message)
+    }
+    const noteAdvertised = (url) => {
+      const next = url ?? ''
+      if (next === loggedUrl) return
+      loggedUrl = next
+      if (next !== '') ctx.logger.info(`lan-subnet-access: LAN URL ${next}`)
+    }
+    const restoreAdvertised = () => {
+      if (wrappedWebApp !== undefined && wrappedWebApp.getAdvertisedUrl === wrappedFunction) {
+        try {
+          wrappedWebApp.getAdvertisedUrl = wrappedOriginal
+        } catch (error) {
+          warnAdvertiseOnce(wrappedWebApp, `lan-subnet-access: cannot restore the advertised Web URL (${error instanceof Error ? error.message : String(error)})`)
+        }
+      }
+      wrappedWebApp = undefined
+      wrappedOriginal = undefined
+      wrappedFunction = undefined
+    }
+    const ensureAdvertisedWrapper = () => {
+      const service = ctx.get('webApp')
+      if (service === wrappedWebApp) {
+        if (service === undefined || service.getAdvertisedUrl === wrappedFunction) return
+        wrappedWebApp = undefined
+        wrappedOriginal = undefined
+        wrappedFunction = undefined
+      } else {
+        restoreAdvertised()
+      }
+      if (service === undefined || typeof service.getAdvertisedUrl !== 'function') return
+      const original = service.getAdvertisedUrl
+      const wrapper = function (...args) {
+        return visibleUrl ?? original.apply(this, args)
+      }
+      try {
+        service.getAdvertisedUrl = wrapper
+        wrappedWebApp = service
+        wrappedOriginal = original
+        wrappedFunction = wrapper
+      } catch (error) {
+        warnAdvertiseOnce(service, `lan-subnet-access: cannot override the advertised Web URL (${error instanceof Error ? error.message : String(error)})`)
+      }
+    }
+    let advertisedGeneration = 0
+    const syncAdvertised = (addresses, port, protocol, autoListen) => {
+      ensureAdvertisedWrapper()
+      const generation = ++advertisedGeneration
+      if (addresses.length === 0) {
+        visibleUrl = undefined
+        noteAdvertised(visibleUrl)
+        return
+      }
+      const scheme = protocol === 'https:' ? 'https:' : 'http:'
+      visibleUrl = `${scheme}//${addresses[0]}:${port}/`
+      noteAdvertised(visibleUrl)
+      if (!autoListen) return
+      void discoverPrimaryIPv4().then((primary) => {
+        if (generation !== advertisedGeneration) return
+        if (primary !== undefined && addresses.includes(primary)) {
+          visibleUrl = `${scheme}//${primary}:${port}/`
+          noteAdvertised(visibleUrl)
+        }
+      })
+    }
+
+    const sync = () => {
+      let settings
+      try {
+        settings = readSettings(config, origin)
+      } catch (error) {
+        noteProblem(`lan-subnet-access: cannot apply configuration (${error instanceof Error ? error.message : String(error)}); nothing is exposed`)
+        closeAll()
+        clearAuthorityHosts()
+        syncAdvertised([], 0, origin?.protocol ?? 'http:', false)
+        return
+      }
+      const { allow } = settings
+      const protocol = origin?.protocol ?? 'http:'
       if (allow.length === 0) {
-        warn('lan-subnet-access: allow is empty, so nothing is exposed; add the CIDR ranges to admit')
+        noteProblem('lan-subnet-access: allow is empty, so nothing is exposed; add the CIDR ranges to admit')
         closeAll()
+        clearAuthorityHosts()
+        syncAdvertised([], settings.port, protocol, false)
         return
       }
-      const addresses = resolveListen(settings.listen, allow, origin?.host)
+      const addresses = resolveListen(settings.listen, settings.autoListen, origin?.host)
       for (const [address, relay] of relays) {
         if (addresses.includes(address)) continue
         relay.close()
         relays.delete(address)
       }
       if (addresses.length === 0) {
-        warn('lan-subnet-access: no local IPv4 address matches listen or the allow list; nothing is exposed')
+        noteProblem(settings.autoListen
+          ? 'lan-subnet-access: this machine has no non-loopback IPv4 address to expose'
+          : 'lan-subnet-access: listen is empty and autoListen is disabled; nothing is exposed')
+        clearAuthorityHosts()
+        syncAdvertised([], settings.port, protocol, false)
         return
       }
+      noteProblem('')
       for (const address of addresses) {
         const existing = relays.get(address)
         if (existing !== undefined) {
@@ -345,15 +554,30 @@ export function apply(ctx, config) {
           note: (message) => ctx.logger.info(message),
         }))
       }
+      syncAuthorityHosts(addresses, settings.port)
+      syncAdvertised(addresses, settings.port, protocol, settings.autoListen)
     }
+
     sync()
+    const refresh = setInterval(sync, AUTO_REFRESH_MS)
+    if (typeof refresh.unref === 'function') refresh.unref()
+    ctx.inject(['webApp'], (scope) => {
+      scope.effect(() => {
+        sync()
+        return () => {}
+      }, 'lan-subnet-access: advertise the LAN URL once webApp is ready')
+    })
     const off = ctx.on('loader/volatile-update', sync)
     return () => {
       off()
+      clearInterval(refresh)
+      advertisedGeneration += 1
       closeAll()
+      clearAuthorityHosts()
+      restoreAdvertised()
     }
   })
 }
 
-/** Wait for the Web carrier before reading its origin. */
-export const inject = ['webServer']
+/** Wait for the Web carrier and Connection before reading their services. */
+export const inject = ['webServer', 'connection']

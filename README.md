@@ -8,36 +8,56 @@ rejected) and its browser trust fence matches authorities, not source
 addresses. This bundle therefore adds plain TCP relays: each one listens on a
 local IPv4 address, closes any peer outside the configured CIDR ranges, and
 otherwise forwards bytes unchanged to the listener's own origin. Host and Origin
-headers are forwarded as the browser sent them, so the Connection row must
-trust those authorities; this bundle's patch supplies them together with an
-advertised LAN URL. The allowed source ranges can be viewed and edited from
-**Settings → Remote connection → Allowed subnets**.
+headers are forwarded as the browser sent them. The plugin registers every
+exposed authority with the running Connection service and advertises a LAN URL,
+so `allow` is the only access setting you normally need to change. It can be
+edited from **Settings → Remote connection → Allowed subnets**.
+
+## How addresses are chosen
+
+- **Listening:** with `autoListen: true` (the default), every non-loopback,
+  non-link-local IPv4 address on this machine is exposed whenever `allow` is
+  non-empty. No `listen` list is needed. Set `autoListen: false` with an
+  explicit `listen` list to restrict the exposed interfaces.
+- **Trusted hosts:** for each exposed address, the plugin adds
+  `address:port` to Connection's `trustedHosts` while it runs. Entries are
+  removed when the address disappears or `allow` becomes empty. The static
+  `trustedHosts` entries in an older bundle patch are no longer needed.
+- **Advertised URL:** while active, the plugin makes the Web runtime advertise
+  `http(s)://<LAN address>:<relay port>/`. It prefers the address selected by
+  the machine's default route when that address is exposed, and otherwise the
+  first exposed address. The chosen URL is logged.
+- **Source filter:** `allow` is the only persisted access policy. An empty list
+  exposes nothing.
 
 ## Row configuration
 
 | Field | Default | Meaning |
 |---|---|---|
-| `listen` | `[]` | Local IPv4 addresses to expose. Empty means every local address that already falls inside `allow`. |
 | `allow` | `[]` | Source ranges admitted, as IPv4 CIDR text. An empty list exposes nothing; prefix `0` is refused. Editable in **Settings → Remote connection**. |
-| `port` | listener port | Port served on each exposed address; not the GUI port. |
+| `autoListen` | `true` | Expose every non-loopback, non-link-local IPv4 address while `allow` is non-empty. |
+| `listen` | `[]` | Explicit local IPv4 addresses, used only when `autoListen` is `false`. |
+| `port` | listener port | Port served on each exposed LAN address; not the GUI port. |
 | `logDenied` | `true` | Log refused sources, at most once every two seconds. |
 | `maxConnections` | `128` | Concurrent connections per exposed address. |
 | `upstreamHost` / `upstreamPort` | the listener origin | Forwarding target; normally left unset. |
 
 ## Usage
 
-The bundle patch already inserts the row, trusts `192.168.2.108:3080` and
-`10.0.8.100:3080`, and advertises `http://192.168.2.108:3080/` for Remote
-connection logins.
+The bundle patch inserts the row with `autoListen: true`; it does not pin a
+`listen` list, trusted hosts or a public URL. To change the admitted source
+networks, open **Settings → Remote connection**, edit **Allowed subnets** (one
+IPv4 address or CIDR range per line), and select **Save**. The section reads the
+row's live value, validates the draft before saving, and writes an override to
+the active profile. A save applies immediately without restarting the plugin:
+the relays update their admission lists, listening addresses and trusted
+authorities, and connections from removed ranges are closed.
 
-To view or change the allowed source networks, open **Settings → Remote
-connection** and edit **Allowed subnets** (one IPv4 address or CIDR range per
-line), then select **Save**. The section reads the row's live value, validates
-the draft before saving, and writes an override to the active profile. A save
-applies immediately without restarting the plugin; connections from ranges you
-remove are closed. Other fields, such as `listen`, `port` and the advertised
-URL, are still changed by editing `cordis.patch.yml` in this directory and
-re-enabling the row in Plugins.
+A save from the settings form writes a complete config override, pinning the
+row's ordinary fields. Older profile overrides may therefore still contain a
+`listen` list; it is ignored while `autoListen` is true. To restrict the exposed
+interfaces deliberately, set `autoListen: false` and provide `listen` in
+`cordis.patch.yml`, then restart DSH or re-enable the row in Plugins.
 
 Disabling the row or removing the bundle stops accepting at once and drops the
 connections the relays still hold; the GUI itself keeps serving its own
@@ -46,20 +66,29 @@ listener.
 ## Limitations
 
 - IPv4 only. IPv6 peers never match an IPv4 range.
-- The Remote connection section edits only `allow`. After saving, the profile
-  patch keeps that override even if the bundle's own `allow` value changes.
-- The advertised URL and the trusted authorities are literal addresses; a new
-  DHCP lease or a different LAN address needs those entries updated.
+- With `autoListen: true`, VPN, VM and other non-loopback IPv4 interfaces are
+  exposed too. `allow` still filters their sources, but a broad range such as
+  `192.168.0.0/16` admits clients on every matching interface. Use
+  `autoListen: false` plus `listen` to expose only selected interfaces.
+- The plugin updates the running Connection trusted-host list and advertises
+  its URL through the running `webApp` service. These updates are in memory and
+  reapplied on every start. If a future DSH version changes either service, the
+  plugin logs a warning and the addresses need to be configured manually.
+- The advertised URL follows the primary exposed LAN address, not necessarily
+  the address the current browser used. Other exposed addresses remain directly
+  reachable.
+- The Web runtime's startup URL line and the `DSH_WEB_URL` shell variable use
+  the listener's own origin (usually loopback) because the bundle no longer
+  pins `publicUrl`. Settings → Remote connection and generated login links use
+  the plugin's advertised LAN URL, and the plugin logs that URL at info level.
 - Plain HTTP over the network carries the session cookie and any login link
-  (`?token=`) in clear text. To use TLS, set the listener's certificate **and**
-  change `publicUrl` here to the `https://` address — otherwise the advertised
-  login URL stays plain HTTP while the listener answers HTTPS.
+  (`?token=`) in clear text. The relay forwards TLS unchanged when the GUI
+  listener itself answers HTTPS, and the advertised URL then uses `https`. The
+  bundle patch still replaces the Web runtime config to disable automatic
+  browser opening, so `--public-url` is not used.
 - Pairing approvals show the relay's address, `127.0.0.1`, as the applicant's
   source IP, because the relay connects to the GUI from loopback. Review
   pending requests by the device that asked for them, not by that IP.
-- While this bundle is installed the Connection row no longer reads
-  `--trusted-host` values, the Web runtime row no longer reads
-  `--public-url`, and no browser opens automatically at startup.
 - Trusting a non-loopback authority switches the directory picker to the
   in-app browser picker instead of the operating system dialog, because the
   deployment is treated as remote.

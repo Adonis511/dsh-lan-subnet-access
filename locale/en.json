@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "LAN subnet access",
-    "description": "Serves the Web GUI on chosen LAN addresses and admits only source addresses inside the configured CIDR ranges, forwarding each accepted connection to the listener's own origin. Disabling the row stops accepting and drops the connections these relays still hold; the GUI itself keeps working."
+    "description": "Exposes the Web GUI on this machine's LAN IPv4 addresses and admits only source addresses inside the configured CIDR ranges. Listening addresses, trusted hosts and the advertised LAN URL follow the current interfaces automatically, and the allowed sources can be edited in Settings → Remote connection. Disabling the row stops accepting and drops the connections these relays still hold; the GUI itself keeps working."
   }
 }
