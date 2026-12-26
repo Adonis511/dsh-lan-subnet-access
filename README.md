@@ -77,15 +77,25 @@ listener.
 - The advertised URL follows the primary exposed LAN address, not necessarily
   the address the current browser used. Other exposed addresses remain directly
   reachable.
-- The Web runtime's startup URL line and the `DSH_WEB_URL` shell variable use
-  the listener's own origin (usually loopback) because the bundle no longer
-  pins `publicUrl`. Settings → Remote connection and generated login links use
-  the plugin's advertised LAN URL, and the plugin logs that URL at info level.
+- The `DSH_WEB_URL` shell variable still resolves to the listener's own origin
+  (usually loopback) because the bundle no longer pins `publicUrl`. The startup
+  URL line, Settings → Remote connection and generated login links are
+  rewritten to the plugin's advertised LAN URL, which the plugin also logs at
+  info level.
 - Plain HTTP over the network carries the session cookie and any login link
   (`?token=`) in clear text. The relay forwards TLS unchanged when the GUI
   listener itself answers HTTPS, and the advertised URL then uses `https`. The
   bundle patch still replaces the Web runtime config to disable automatic
   browser opening, so `--public-url` is not used.
+- DeepSeek account sign-in uses a browser callback that DSH accepts only on a
+  loopback HTTP origin (`localhost`, `127.0.0.1`, or `[::1]` with an explicit
+  port). A browser opened at the LAN URL cannot complete that sign-in and is
+  redirected to `127.0.0.1`. Use an SSH local port forward to the remote
+  loopback listener (for example
+  `ssh -L 127.0.0.1:13080:127.0.0.1:3080 user@host`) and sign in through
+  `http://127.0.0.1:13080/`, or configure an API key instead. The DSH access
+  login (token, QR code, or pairing) uses the advertised LAN URL and does not
+  need a GUI on the remote host.
 - Pairing approvals show the relay's address, `127.0.0.1`, as the applicant's
   source IP, because the relay connects to the GUI from loopback. Review
   pending requests by the device that asked for them, not by that IP.

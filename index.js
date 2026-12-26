@@ -500,6 +500,43 @@ export function apply(ctx, config) {
         }
       })
     }
+    const rewriteEntryUrls = (baseUrl, entries) => {
+      if (visibleUrl === undefined || !Array.isArray(entries)) return
+      let baseOrigin
+      let advertised
+      try {
+        baseOrigin = new URL(baseUrl).origin
+        advertised = new URL(visibleUrl)
+      } catch (_error) {
+        return
+      }
+      if (baseOrigin === advertised.origin) return
+      const rewrite = (entry) => {
+        if (entry === null || typeof entry !== 'object' || typeof entry.url !== 'string') return
+        let url
+        try {
+          url = new URL(entry.url)
+        } catch (_error) {
+          return
+        }
+        if (url.origin !== baseOrigin) return
+        url.protocol = advertised.protocol
+        url.host = advertised.host
+        entry.url = url.href
+      }
+      for (const entry of entries) rewrite(entry)
+      const originalPush = entries.push
+      if (typeof originalPush === 'function') {
+        try {
+          entries.push = function (...items) {
+            for (const item of items) rewrite(item)
+            return originalPush.apply(this, items)
+          }
+        } catch (_error) {
+          // A frozen entries array already holds every contributor's URL.
+        }
+      }
+    }
 
     const sync = () => {
       let settings
@@ -568,8 +605,10 @@ export function apply(ctx, config) {
       }, 'lan-subnet-access: advertise the LAN URL once webApp is ready')
     })
     const off = ctx.on('loader/volatile-update', sync)
+    const offEntryUrl = ctx.on('webserver/entry-url', rewriteEntryUrls)
     return () => {
       off()
+      offEntryUrl()
       clearInterval(refresh)
       advertisedGeneration += 1
       closeAll()
